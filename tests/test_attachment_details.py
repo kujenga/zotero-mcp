@@ -9,8 +9,12 @@ from zotero_mcp import MAX_FULLTEXT_ATTEMPTS, get_item_fulltext
 from zotero_mcp.client import (
     AttachmentDetails,
     get_attachment_candidates,
-    get_attachment_details,
 )
+
+
+def _best(zot: Any, item: dict[str, Any]) -> AttachmentDetails | None:
+    candidates = get_attachment_candidates(zot, item)
+    return candidates[0] if candidates else None
 
 
 def _child_attachment(
@@ -88,17 +92,17 @@ def test_get_item_fulltext_records_exception_type_when_message_empty(
     assert "Couldn't list attachments: SilentTimeoutError." in result
 
 
-def test_get_attachment_details_propagates_children_error(
+def test_attachment_selection_propagates_children_error(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
-    """get_attachment_details lets transport errors propagate to the caller."""
+    """Attachment lookup lets transport errors propagate to the caller."""
     mock_zotero.children.side_effect = RuntimeError("connection reset")
 
     with pytest.raises(RuntimeError, match="connection reset"):
-        get_attachment_details(mock_zotero, sample_item)
+        _best(mock_zotero, sample_item)
 
 
-def test_get_attachment_details_does_not_pick_supplement_by_md5(
+def test_attachment_selection_does_not_pick_supplement_by_md5(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
     """Attachment selection must not rank files by their MD5 hash."""
@@ -106,12 +110,12 @@ def test_get_attachment_details_does_not_pick_supplement_by_md5(
     supplement_pdf = _child_attachment("SUPPLEM2", md5="f0e1d2c3b4")
     mock_zotero.children.return_value = [main_pdf, supplement_pdf]
 
-    details = get_attachment_details(mock_zotero, sample_item)
+    details = _best(mock_zotero, sample_item)
 
     assert details == AttachmentDetails(key="MAINPDF1", content_type="application/pdf")
 
 
-def test_get_attachment_details_prefers_earliest_date_across_file_link_modes(
+def test_attachment_selection_prefers_earliest_date_across_file_link_modes(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
     """Earlier Connector (imported_url) or linked_file PDFs beat later supplements."""
@@ -129,12 +133,12 @@ def test_get_attachment_details_prefers_earliest_date_across_file_link_modes(
     )
     mock_zotero.children.return_value = [later_supplement, earlier_connector_pdf]
 
-    details = get_attachment_details(mock_zotero, sample_item)
+    details = _best(mock_zotero, sample_item)
 
     assert details == AttachmentDetails(key="MAIN2", content_type="application/pdf")
 
 
-def test_get_attachment_details_prefers_parent_url_match_before_date(
+def test_attachment_selection_prefers_parent_url_match_before_date(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
     """An attachment matching the parent item's URL beats an older preprint PDF."""
@@ -152,14 +156,14 @@ def test_get_attachment_details_prefers_parent_url_match_before_date(
     )
     mock_zotero.children.return_value = [preprint, published]
 
-    details = get_attachment_details(mock_zotero, sample_item)
+    details = _best(mock_zotero, sample_item)
 
     assert details == AttachmentDetails(
         key="PUBLISHED2", content_type="application/pdf"
     )
 
 
-def test_get_attachment_details_skips_linked_url_bookmarks(
+def test_attachment_selection_skips_linked_url_bookmarks(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
     """linked_url bookmarks have no stored file and are excluded from selection."""
@@ -177,7 +181,7 @@ def test_get_attachment_details_skips_linked_url_bookmarks(
     )
     mock_zotero.children.return_value = [bookmark, epub]
 
-    details = get_attachment_details(mock_zotero, sample_item)
+    details = _best(mock_zotero, sample_item)
 
     assert details == AttachmentDetails(
         key="EPUB2", content_type="application/epub+zip"
@@ -185,10 +189,10 @@ def test_get_attachment_details_skips_linked_url_bookmarks(
 
     # When an item only has a linked_url child, no attachment is returned.
     mock_zotero.children.return_value = [bookmark]
-    assert get_attachment_details(mock_zotero, sample_item) is None
+    assert _best(mock_zotero, sample_item) is None
 
 
-def test_get_attachment_details_content_type_ranking_tiers(
+def test_attachment_selection_content_type_ranking_tiers(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
     """Content type priority ranks PDF > HTML > other non-empty > empty."""
@@ -214,59 +218,58 @@ def test_get_attachment_details_content_type_ranking_tiers(
     )
 
     mock_zotero.children.return_value = [empty_ct, other_ct, html, pdf]
-    assert get_attachment_details(mock_zotero, sample_item) == AttachmentDetails(
+    assert _best(mock_zotero, sample_item) == AttachmentDetails(
         key="PDF4", content_type="application/pdf"
     )
 
     mock_zotero.children.return_value = [empty_ct, other_ct, html]
-    assert get_attachment_details(mock_zotero, sample_item) == AttachmentDetails(
+    assert _best(mock_zotero, sample_item) == AttachmentDetails(
         key="HTML3", content_type="text/html; charset=utf-8"
     )
 
     mock_zotero.children.return_value = [empty_ct, other_ct]
-    assert get_attachment_details(mock_zotero, sample_item) == AttachmentDetails(
+    assert _best(mock_zotero, sample_item) == AttachmentDetails(
         key="EPUB2", content_type="application/epub+zip"
     )
 
 
-def test_get_attachment_details_handles_direct_attachments_and_missing_keys(
-    mock_zotero: Any,
-) -> None:
-    """Direct attachments validate keys/linkMode and tolerate missing contentType."""
-    direct_no_ct = {
+def test_attachment_selection_handles_direct_attachments(mock_zotero: Any) -> None:
+    """Direct attachments select themselves unless they are bookmarks or trashed."""
+    direct = {
         "key": "DIRECT1",
-        "data": {"itemType": "attachment", "contentType": None},
+        "data": {"key": "DIRECT1", "itemType": "attachment", "contentType": None},
     }
-    assert get_attachment_details(mock_zotero, direct_no_ct) == AttachmentDetails(
+    assert _best(mock_zotero, direct) == AttachmentDetails(
         key="DIRECT1", content_type=""
     )
-    mock_zotero.children.assert_not_called()
 
-    direct_bookmark = {
-        "key": "DIRECT2",
-        "data": {"itemType": "attachment", "linkMode": "linked_url"},
-    }
-    assert get_attachment_details(mock_zotero, direct_bookmark) is None
+    direct["data"]["linkMode"] = "linked_url"
+    assert _best(mock_zotero, direct) is None
 
-    direct_keyless = {"key": "", "data": {"itemType": "attachment"}}
-    assert get_attachment_details(mock_zotero, direct_keyless) is None
-
-    parent_keyless = {"key": "", "data": {"itemType": "journalArticle"}}
-    assert get_attachment_details(mock_zotero, parent_keyless) is None
+    direct["data"]["linkMode"] = "imported_file"
+    direct["data"]["deleted"] = 1
+    assert _best(mock_zotero, direct) is None
     mock_zotero.children.assert_not_called()
 
 
-def test_get_attachment_details_tolerates_missing_content_type_and_skips_keyless(
+def test_malformed_attachment_responses_read_as_lookup_errors(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
-    """Attachments missing contentType normalize to empty string; missing keys skip."""
-    keyless = {"key": "", "data": {"itemType": "attachment"}}
-    no_ct = _child_attachment("OTHER1", content_type=None)
-    mock_zotero.children.return_value = [keyless, no_ct]
+    """Payloads that break the API contract don't masquerade as "no attachment"."""
+    mock_zotero.item.return_value = sample_item
 
-    details = get_attachment_details(mock_zotero, sample_item)
+    for children in (
+        {"error": "rate limited"},
+        [{"key": "", "data": {"itemType": "attachment"}}],
+    ):
+        mock_zotero.children.return_value = children
+        with pytest.raises((KeyError, TypeError)):
+            get_attachment_candidates(mock_zotero, sample_item)
 
-    assert details == AttachmentDetails(key="OTHER1", content_type="")
+        result = get_item_fulltext("ABCD1234")
+        assert "Test Article" in result
+        assert "Couldn't list attachments" in result
+        assert "No suitable attachment found" not in result
 
 
 def test_get_item_fulltext_handles_fulltext_404_and_transient_errors(
@@ -319,14 +322,10 @@ def test_summarize_error_truncation_and_punctuation(
     assert "Couldn't list attachments: RuntimeError." in dot_result
 
 
-def test_get_attachment_details_rejects_non_list_children_and_skips_trashed_or_notes(
+def test_attachment_selection_skips_trashed_and_notes_and_prefers_dated(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
-    """Non-list children raise TypeError; trashed attachments and notes are skipped."""
-    mock_zotero.children.return_value = {"error": "rate limited"}
-    with pytest.raises(TypeError, match="Unexpected children response type"):
-        get_attachment_details(mock_zotero, sample_item)
-
+    """Trashed attachments and notes are skipped; dated attachments beat undated ones."""
     trashed_pdf = _child_attachment("TRASH1", date_added="2020-01-01T00:00:00Z")
     trashed_pdf["data"]["deleted"] = 1
     note_child = {"key": "NOTE1", "data": {"key": "NOTE1", "itemType": "note"}}
@@ -339,9 +338,8 @@ def test_get_attachment_details_rejects_non_list_children_and_skips_trashed_or_n
         undated_pdf,
         dated_pdf,
     ]
-    assert get_attachment_details(mock_zotero, sample_item) == AttachmentDetails(
-        key="DATED3", content_type="application/pdf"
-    )
+    keys = [c.key for c in get_attachment_candidates(mock_zotero, sample_item)]
+    assert keys == ["DATED3", "UNDATED2"]
 
 
 def test_get_item_fulltext_handles_empty_content_and_unknown_type(
@@ -443,28 +441,31 @@ def test_get_item_fulltext_reports_best_attachment_when_none_has_text(
     assert "Word Count" not in result
 
 
-def test_get_item_fulltext_prefers_retry_cue_when_a_fallback_errors(
+def test_get_item_fulltext_stops_at_transient_error(
     mock_zotero: Any, sample_item: dict[str, Any]
 ) -> None:
-    """A transient error on any candidate means a retry may still find text."""
+    """Transient errors don't fall back: a retry may still reach a better attachment."""
     mock_zotero.item.return_value = sample_item
     mock_zotero.children.return_value = [
         _child_attachment("FIRSTPDF", date_added="2024-01-01T00:00:00Z"),
         _child_attachment("OTHERPDF", date_added="2024-01-02T00:00:00Z"),
+        _child_attachment("THIRDPDF", date_added="2024-01-03T00:00:00Z"),
     ]
     mock_zotero.fulltext_item.side_effect = _fulltext_by_key(
         {
             "FIRSTPDF": {"content": ""},
             "OTHERPDF": HTTPError("\nCode: 503\nResponse: <html>Unavailable</html>"),
+            "THIRDPDF": {"content": "supplementary text"},
         }
     )
 
     result = get_item_fulltext("ABCD1234")
 
-    assert "- **Key**: `FIRSTPDF`" in result
-    assert "`OTHERPDF` (error retrieving full text)" in result
+    assert "- **Key**: `OTHERPDF`" in result
+    assert "**Other attachments checked**: `FIRSTPDF` (no extractable text)" in result
     assert "Couldn't retrieve full text: Code: 503." in result
     assert "retry for full text" in result
+    assert "supplementary text" not in result
 
 
 def test_get_item_fulltext_caps_fallback_attempts(

@@ -53,24 +53,35 @@ def _content_type_rank(content_type: str) -> int:
 # (https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/item.js)
 # adapted for full-text extraction: rank by content-type tier (PDF > HTML > other
 # non-empty MIME > empty), then whether a non-empty attachment URL matches the
-# parent item's URL, then earliest UTC ISO-8601 dateAdded timestamp, and finally
-# API response order. All file-backed link modes (imported_file, imported_url
-# from Zotero Connector, linked_file) share equal priority so a later manually
-# attached supplement does not outrank a Connector PDF.
+# parent item's URL, then earliest UTC ISO-8601 dateAdded timestamp. The sort is
+# stable, so remaining ties keep API response order. All file-backed link modes
+# (imported_file, imported_url from Zotero Connector, linked_file) share equal
+# priority so a later manually attached supplement does not outrank a Connector PDF.
 def _attachment_sort_key(
-    child_data: dict[str, Any], index: int, parent_url: str
-) -> tuple[int, int, int, str, int]:
-    content_type = child_data.get("contentType") or ""
-    child_url = child_data.get("url") or ""
-    url_match_rank = 0 if (parent_url and child_url == parent_url) else 1
-    date_added = child_data.get("dateAdded") or ""
-    date_rank = 0 if date_added else 1
+    data: dict[str, Any], parent_url: str
+) -> tuple[int, int, int, str]:
+    date_added = data.get("dateAdded") or ""
     return (
-        _content_type_rank(content_type),
-        url_match_rank,
-        date_rank,
+        _content_type_rank(data.get("contentType") or ""),
+        0 if parent_url and data.get("url") == parent_url else 1,
+        0 if date_added else 1,
         date_added,
-        index,
+    )
+
+
+# linked_url attachments are bare bookmarks with no stored file, so Zotero
+# never indexes them; trashed attachments are skipped like Zotero does.
+def _is_usable_attachment(data: dict[str, Any]) -> bool:
+    return (
+        data.get("itemType") == "attachment"
+        and data.get("linkMode") != "linked_url"
+        and not data.get("deleted")
+    )
+
+
+def _attachment_details(data: dict[str, Any]) -> AttachmentDetails:
+    return AttachmentDetails(
+        key=data["key"], content_type=data.get("contentType") or ""
     )
 
 
@@ -81,61 +92,20 @@ def get_attachment_candidates(
     """Return the item's usable attachments, best first.
 
     A direct attachment yields itself; a regular item yields its child
-    attachments ranked by _attachment_sort_key.
+    attachments. Malformed API responses raise rather than read as "no
+    attachments", so callers can report them as retryable lookup errors.
     """
-    data = item.get("data") or {}
-    item_type = data.get("itemType")
-    item_key = data.get("key") or item.get("key") or ""
+    data = item["data"]
+    if data["itemType"] == "attachment":
+        return [_attachment_details(data)] if _is_usable_attachment(data) else []
 
-    # Direct attachment - skip bare URL bookmarks, trashed items, and missing keys
-    if item_type == "attachment":
-        if data.get("linkMode") == "linked_url" or data.get("deleted") or not item_key:
-            return []
-        return [
-            AttachmentDetails(
-                key=item_key,
-                content_type=data.get("contentType") or "",
-            )
-        ]
-
-    if not item_key:
-        return []
-
+    attachments = [
+        child["data"]
+        for child in zot.children(data["key"])
+        if _is_usable_attachment(child["data"])
+    ]
     parent_url = data.get("url") or ""
-    children: Any = zot.children(item_key)
-    if not isinstance(children, list):
-        raise TypeError(f"Unexpected children response type: {type(children).__name__}")
-
-    ranked: list[tuple[tuple[int, int, int, str, int], AttachmentDetails]] = []
-    for index, child in enumerate(children):
-        if not isinstance(child, dict):
-            continue
-        child_data = child.get("data") or {}
-        if child_data.get("itemType") != "attachment":
-            continue
-        if child_data.get("linkMode") == "linked_url" or child_data.get("deleted"):
-            continue
-        key = child_data.get("key") or child.get("key") or ""
-        if not key:
-            continue
-        ranked.append(
-            (
-                _attachment_sort_key(child_data, index, parent_url),
-                AttachmentDetails(
-                    key=key,
-                    content_type=child_data.get("contentType") or "",
-                ),
-            )
-        )
-
-    ranked.sort(key=lambda entry: entry[0])
-    return [details for _, details in ranked]
-
-
-def get_attachment_details(
-    zot: zotero.Zotero,
-    item: dict[str, Any],
-) -> AttachmentDetails | None:
-    """Get the best attachment's key and content type for a Zotero item."""
-    candidates = get_attachment_candidates(zot, item)
-    return candidates[0] if candidates else None
+    attachments.sort(
+        key=lambda child_data: _attachment_sort_key(child_data, parent_url)
+    )
+    return [_attachment_details(child_data) for child_data in attachments]
