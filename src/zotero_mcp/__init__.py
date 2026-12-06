@@ -347,6 +347,20 @@ def format_item(item: dict[str, Any]) -> str:
     return "\n".join(formatted)
 
 
+# pyzotero formats HTTP errors as multi-line blocks beginning with a leading
+# newline ("\nCode: 503\nURL: ...\nMethod: GET\nResponse: <html>..."). Extract
+# only the first non-empty line so bracketed Markdown stays intact and raw HTML
+# bodies or library URLs are not dumped into tool output.
+def _summarize_error(exc: Exception, max_len: int = 200) -> str:
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    summary = " ".join(lines[0].split()).rstrip(".") if lines else ""
+    if not summary:
+        return type(exc).__name__
+    if len(summary) > max_len:
+        return f"{summary[: max_len - 3].rstrip(' .')}..."
+    return summary
+
+
 @mcp.tool(
     name="zotero_item_metadata",
     description="Get the complete metadata for a specific Zotero item, given the item key. Includes the citation key, publication details, identifiers, and timestamps.",
@@ -360,25 +374,15 @@ def get_item_metadata(item_key: str) -> str:
         if not item:
             return f"No item found with key: {item_key}"
         return format_item(item)
+    # pyzotero signals an unknown key with a 404 error rather than an empty
+    # result, so report it the same way as an empty response.
+    except ResourceNotFoundError:
+        return f"No item found with key: {item_key}"
     # Broad catch is deliberate at an MCP tool boundary: an escaping exception
     # aborts the tool call, whereas an error string lets the model see what
     # went wrong and recover.
     except Exception as e:  # noqa: BLE001
-        return f"Error retrieving item metadata: {e!s}"
-
-
-# pyzotero formats HTTP errors as multi-line blocks beginning with a leading
-# newline ("\nCode: 503\nURL: ...\nMethod: GET\nResponse: <html>..."). Extract
-# only the first non-empty line so bracketed Markdown stays intact and raw HTML
-# bodies or library URLs are not dumped into tool output.
-def _summarize_error(exc: Exception, max_len: int = 200) -> str:
-    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
-    summary = " ".join(lines[0].split()).rstrip(".") if lines else ""
-    if not summary:
-        return type(exc).__name__
-    if len(summary) > max_len:
-        return f"{summary[: max_len - 3].rstrip(' .')}..."
-    return summary
+        return f"Error retrieving item metadata: {_summarize_error(e)}"
 
 
 # The top-ranked attachment can have an empty or missing full-text index (e.g.
@@ -511,9 +515,12 @@ def get_item_fulltext(item_key: str) -> str:
         # Combine all sections
         return f"{header}{attachment_info}{full_text}"
 
+    # Attachment and full-text 404s are handled above, so this one is zot.item().
+    except ResourceNotFoundError:
+        return f"No item found with key: {item_key}"
     # See get_item_metadata: errors are reported to the caller, not raised.
     except Exception as e:  # noqa: BLE001
-        return f"Error retrieving item full text: {e!s}"
+        return f"Error retrieving item full text: {_summarize_error(e)}"
 
 
 # Child items are returned as search results in their own right, and under
