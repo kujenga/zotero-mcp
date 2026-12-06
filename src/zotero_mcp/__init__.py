@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal, NamedTuple
 
 from mcp.server import MCPServer
 from pydantic import Field
-from pyzotero.zotero_errors import ResourceNotFoundError
+from pyzotero.errors import ResourceNotFoundError
 
 from zotero_mcp.client import (
     AttachmentDetails,

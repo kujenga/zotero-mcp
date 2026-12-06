@@ -1100,7 +1100,7 @@ requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = ">=2.2.0,<3" },
     { name = "pydantic", specifier = ">=2.10.6" },
     { name = "python-dotenv", specifier = ">=1.0.1" },
-    { name = "pyzotero", specifier = ">=1.6.8" },
+    { name = "pyzotero", specifier = ">=1.8.0" },
 ]
 
 [package.metadata.requires-dev]

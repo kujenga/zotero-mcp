@@ -3,7 +3,7 @@
 from typing import Any
 
 import pytest
-from pyzotero.zotero_errors import HTTPError, ResourceNotFoundError
+from pyzotero.errors import HTTPError, ResourceNotFoundError
 
 from zotero_mcp import MAX_FULLTEXT_ATTEMPTS, get_item_fulltext
 from zotero_mcp.client import (
