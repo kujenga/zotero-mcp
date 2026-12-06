@@ -5,9 +5,10 @@ from typing import Any
 import pytest
 from pyzotero.zotero_errors import HTTPError, ResourceNotFoundError
 
-from zotero_mcp import get_item_fulltext
+from zotero_mcp import MAX_FULLTEXT_ATTEMPTS, get_item_fulltext
 from zotero_mcp.client import (
     AttachmentDetails,
+    get_attachment_candidates,
     get_attachment_details,
 )
 
@@ -356,3 +357,128 @@ def test_get_item_fulltext_handles_empty_content_and_unknown_type(
     assert "- **Type**: unknown" in result
     assert "Word Count" not in result
     assert "Attachment is available but text extraction is not possible" in result
+
+
+def _fulltext_by_key(responses: dict[str, Any]) -> Any:
+    """Build a fulltext_item side effect that returns or raises per attachment key."""
+
+    def fulltext_item(key: str) -> Any:
+        response = responses[key]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    return fulltext_item
+
+
+def test_get_attachment_candidates_returns_all_usable_attachments_best_first(
+    mock_zotero: Any, sample_item: dict[str, Any]
+) -> None:
+    mock_zotero.children.return_value = [
+        _child_attachment("SNAPSHOT", "text/html", date_added="2024-01-01T00:00:00Z"),
+        _child_attachment(
+            "LATERPDF", link_mode="imported_file", date_added="2024-01-03T00:00:00Z"
+        ),
+        _child_attachment("BOOKMARK", "text/html", link_mode="linked_url"),
+        _child_attachment(
+            "EARLYPDF", link_mode="imported_url", date_added="2024-01-02T00:00:00Z"
+        ),
+    ]
+
+    keys = [c.key for c in get_attachment_candidates(mock_zotero, sample_item)]
+
+    assert keys == ["EARLYPDF", "LATERPDF", "SNAPSHOT"]
+
+
+def test_get_item_fulltext_falls_back_when_best_attachment_has_no_text(
+    mock_zotero: Any, sample_item: dict[str, Any]
+) -> None:
+    """A scanned Connector PDF with an empty index doesn't hide an OCR'd copy."""
+    mock_zotero.item.return_value = sample_item
+    mock_zotero.children.return_value = [
+        _child_attachment(
+            "OCRCOPY1", link_mode="imported_file", date_added="2024-11-23T22:18:21Z"
+        ),
+        _child_attachment(
+            "SCANNED1", link_mode="imported_url", date_added="2024-11-23T22:14:40Z"
+        ),
+    ]
+    mock_zotero.fulltext_item.side_effect = _fulltext_by_key(
+        {
+            "SCANNED1": {"content": "", "indexedPages": 100, "totalPages": 100},
+            "OCRCOPY1": {"content": "recognized text of the report"},
+        }
+    )
+
+    result = get_item_fulltext("ABCD1234")
+
+    assert "Test Article" in result
+    assert "- **Key**: `OCRCOPY1`" in result
+    assert "**Other attachments checked**: `SCANNED1` (no extractable text)" in result
+    assert "- **Word Count**: ~5" in result
+    assert "recognized text of the report" in result
+    assert "text extraction is not possible" not in result
+
+
+def test_get_item_fulltext_reports_best_attachment_when_none_has_text(
+    mock_zotero: Any, sample_item: dict[str, Any]
+) -> None:
+    mock_zotero.item.return_value = sample_item
+    mock_zotero.children.return_value = [
+        _child_attachment("FIRSTPDF", date_added="2024-01-01T00:00:00Z"),
+        _child_attachment("SNAPSHOT", "text/html", date_added="2024-01-02T00:00:00Z"),
+    ]
+    mock_zotero.fulltext_item.side_effect = _fulltext_by_key(
+        {
+            "FIRSTPDF": {"content": "   "},
+            "SNAPSHOT": ResourceNotFoundError("\nCode: 404\nResponse: Not found"),
+        }
+    )
+
+    result = get_item_fulltext("ABCD1234")
+
+    assert "- **Key**: `FIRSTPDF`" in result
+    assert "**Other attachments checked**: `SNAPSHOT` (no full-text index)" in result
+    assert "text extraction is not possible" in result
+    assert "Word Count" not in result
+
+
+def test_get_item_fulltext_prefers_retry_cue_when_a_fallback_errors(
+    mock_zotero: Any, sample_item: dict[str, Any]
+) -> None:
+    """A transient error on any candidate means a retry may still find text."""
+    mock_zotero.item.return_value = sample_item
+    mock_zotero.children.return_value = [
+        _child_attachment("FIRSTPDF", date_added="2024-01-01T00:00:00Z"),
+        _child_attachment("OTHERPDF", date_added="2024-01-02T00:00:00Z"),
+    ]
+    mock_zotero.fulltext_item.side_effect = _fulltext_by_key(
+        {
+            "FIRSTPDF": {"content": ""},
+            "OTHERPDF": HTTPError("\nCode: 503\nResponse: <html>Unavailable</html>"),
+        }
+    )
+
+    result = get_item_fulltext("ABCD1234")
+
+    assert "- **Key**: `FIRSTPDF`" in result
+    assert "`OTHERPDF` (error retrieving full text)" in result
+    assert "Couldn't retrieve full text: Code: 503." in result
+    assert "retry for full text" in result
+
+
+def test_get_item_fulltext_caps_fallback_attempts(
+    mock_zotero: Any, sample_item: dict[str, Any]
+) -> None:
+    mock_zotero.item.return_value = sample_item
+    mock_zotero.children.return_value = [
+        _child_attachment(f"PDF{i:05d}", date_added=f"2024-01-0{i + 1}T00:00:00Z")
+        for i in range(MAX_FULLTEXT_ATTEMPTS + 2)
+    ]
+    mock_zotero.fulltext_item.return_value = {"content": ""}
+
+    result = get_item_fulltext("ABCD1234")
+
+    assert mock_zotero.fulltext_item.call_count == MAX_FULLTEXT_ATTEMPTS
+    assert "- **Key**: `PDF00000`" in result
+    assert f"`PDF{MAX_FULLTEXT_ATTEMPTS:05d}`" not in result

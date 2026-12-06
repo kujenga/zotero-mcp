@@ -74,11 +74,15 @@ def _attachment_sort_key(
     )
 
 
-def get_attachment_details(
+def get_attachment_candidates(
     zot: zotero.Zotero,
     item: dict[str, Any],
-) -> AttachmentDetails | None:
-    """Get attachment ID and content type for a Zotero item."""
+) -> list[AttachmentDetails]:
+    """Return the item's usable attachments, best first.
+
+    A direct attachment yields itself; a regular item yields its child
+    attachments ranked by _attachment_sort_key.
+    """
     data = item.get("data") or {}
     item_type = data.get("itemType")
     item_key = data.get("key") or item.get("key") or ""
@@ -86,21 +90,23 @@ def get_attachment_details(
     # Direct attachment - skip bare URL bookmarks, trashed items, and missing keys
     if item_type == "attachment":
         if data.get("linkMode") == "linked_url" or data.get("deleted") or not item_key:
-            return None
-        return AttachmentDetails(
-            key=item_key,
-            content_type=data.get("contentType") or "",
-        )
+            return []
+        return [
+            AttachmentDetails(
+                key=item_key,
+                content_type=data.get("contentType") or "",
+            )
+        ]
 
     if not item_key:
-        return None
+        return []
 
     parent_url = data.get("url") or ""
     children: Any = zot.children(item_key)
     if not isinstance(children, list):
         raise TypeError(f"Unexpected children response type: {type(children).__name__}")
 
-    candidates: list[tuple[tuple[int, int, int, str, int], str, str]] = []
+    ranked: list[tuple[tuple[int, int, int, str, int], AttachmentDetails]] = []
     for index, child in enumerate(children):
         if not isinstance(child, dict):
             continue
@@ -112,20 +118,24 @@ def get_attachment_details(
         key = child_data.get("key") or child.get("key") or ""
         if not key:
             continue
-        content_type = child_data.get("contentType") or ""
-        candidates.append(
+        ranked.append(
             (
                 _attachment_sort_key(child_data, index, parent_url),
-                key,
-                content_type,
+                AttachmentDetails(
+                    key=key,
+                    content_type=child_data.get("contentType") or "",
+                ),
             )
         )
 
-    if candidates:
-        _, key, content_type = min(candidates, key=lambda entry: entry[0])
-        return AttachmentDetails(
-            key=key,
-            content_type=content_type,
-        )
+    ranked.sort(key=lambda entry: entry[0])
+    return [details for _, details in ranked]
 
-    return None
+
+def get_attachment_details(
+    zot: zotero.Zotero,
+    item: dict[str, Any],
+) -> AttachmentDetails | None:
+    """Get the best attachment's key and content type for a Zotero item."""
+    candidates = get_attachment_candidates(zot, item)
+    return candidates[0] if candidates else None

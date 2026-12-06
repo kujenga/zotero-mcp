@@ -6,7 +6,11 @@ from mcp.server import MCPServer
 from pydantic import Field
 from pyzotero.zotero_errors import ResourceNotFoundError
 
-from zotero_mcp.client import get_attachment_details, get_zotero_client
+from zotero_mcp.client import (
+    AttachmentDetails,
+    get_attachment_candidates,
+    get_zotero_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -377,6 +381,76 @@ def _summarize_error(exc: Exception, max_len: int = 200) -> str:
     return summary
 
 
+# The top-ranked attachment can have an empty or missing full-text index (e.g.
+# a scanned Connector PDF next to an OCR'd copy added later), so fall back to
+# the next candidates. Capped to bound fulltext requests per tool call.
+MAX_FULLTEXT_ATTEMPTS = 3
+
+_FULLTEXT_FAILURE_MESSAGES = {
+    "missing": (
+        "[⚠️ Attachment is available, but no full-text index was found in Zotero "
+        "(the file may not be indexed or synced yet, or text extraction may not be possible).]"
+    ),
+    "empty": (
+        "[⚠️ Attachment is available but text extraction is not possible. "
+        "The document may be scanned as images or have other restrictions that prevent text extraction.]"
+    ),
+    "error": (
+        "[⚠️ Couldn't retrieve full text: {error} "
+        "Metadata and attachment details above are complete; retry for full text.]"
+    ),
+}
+
+_FULLTEXT_FAILURE_LABELS = {
+    "missing": "no full-text index",
+    "empty": "no extractable text",
+    "error": "error retrieving full text",
+}
+
+
+class _FulltextFailure(NamedTuple):
+    attachment: AttachmentDetails
+    reason: Literal["missing", "empty", "error"]
+    error: str = ""
+
+
+def _fetch_fulltext(zot: Any, attachment: AttachmentDetails) -> str | _FulltextFailure:
+    """Return the attachment's indexed text, or why it has none."""
+    try:
+        full_text_data: Any = zot.fulltext_item(attachment.key)
+    except ResourceNotFoundError:
+        return _FulltextFailure(attachment, "missing")
+    except Exception as exc:
+        logger.debug(
+            "Failed to retrieve full text for attachment %s",
+            attachment.key,
+            exc_info=True,
+        )
+        error_summary = _summarize_error(exc)
+        suffix = "" if error_summary.endswith("...") else "."
+        return _FulltextFailure(attachment, "error", f"{error_summary}{suffix}")
+    item_text = (
+        full_text_data.get("content") if isinstance(full_text_data, dict) else None
+    )
+    if isinstance(item_text, str) and item_text.strip():
+        return item_text
+    return _FulltextFailure(attachment, "empty")
+
+
+def _format_attachment_info(
+    attachment: AttachmentDetails, others: list[_FulltextFailure]
+) -> str:
+    attachment_type = attachment.content_type or "unknown"
+    info = f"\n## Attachment Information\n- **Key**: `{attachment.key}`\n- **Type**: {attachment_type}"
+    if others:
+        checked = ", ".join(
+            f"`{f.attachment.key}` ({_FULLTEXT_FAILURE_LABELS[f.reason]})"
+            for f in others
+        )
+        info += f"\n- **Other attachments checked**: {checked}"
+    return info
+
+
 @mcp.tool(
     name="zotero_item_fulltext",
     description="Get the full text content of a Zotero item, given the item key of a parent item or specific attachment.",
@@ -395,7 +469,7 @@ def get_item_fulltext(item_key: str) -> str:
         header = format_item(item)
 
         try:
-            attachment = get_attachment_details(zot, item)
+            candidates = get_attachment_candidates(zot, item)
         except Exception as exc:
             logger.debug(
                 "Failed to resolve attachments for item %s",
@@ -411,51 +485,28 @@ def get_item_fulltext(item_key: str) -> str:
             )
             return f"{header}{attachment_info}"
 
-        # Add attachment information
-        if attachment is not None:
-            attachment_type = attachment.content_type or "unknown"
-            attachment_info = f"\n## Attachment Information\n- **Key**: `{attachment.key}`\n- **Type**: {attachment_type}"
-
-            try:
-                full_text_data: Any = zot.fulltext_item(attachment.key)
-            except ResourceNotFoundError:
-                full_text = (
-                    "\n\n## Document Content\n\n"
-                    "[⚠️ Attachment is available, but no full-text index was found in Zotero "
-                    "(the file may not be indexed or synced yet, or text extraction may not be possible).]"
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Failed to retrieve full text for attachment %s",
-                    attachment.key,
-                    exc_info=True,
-                )
-                error_summary = _summarize_error(exc)
-                suffix = "" if error_summary.endswith("...") else "."
-                full_text = (
-                    "\n\n## Document Content\n\n"
-                    f"[⚠️ Couldn't retrieve full text: {error_summary}{suffix} "
-                    "Metadata and attachment details above are complete; retry for full text.]"
-                )
-            else:
-                item_text = (
-                    full_text_data.get("content")
-                    if isinstance(full_text_data, dict)
-                    else None
-                )
-                if isinstance(item_text, str) and item_text.strip():
-                    # Calculate approximate word count
-                    word_count = len(item_text.split())
-                    attachment_info += f"\n- **Word Count**: ~{word_count}"
-
-                    # Format the content with markdown for structure
-                    full_text = f"\n\n## Document Content\n\n{item_text}"
-                else:
-                    # Clear error message when text extraction isn't possible
-                    full_text = "\n\n## Document Content\n\n[⚠️ Attachment is available but text extraction is not possible. The document may be scanned as images or have other restrictions that prevent text extraction.]"
-        else:
+        if not candidates:
             attachment_info = "\n\n## Attachment Information\n[❌ No suitable attachment found for full text extraction. This item may not have any attached files or they may not be in a supported format.]"
-            full_text = ""
+            return f"{header}{attachment_info}"
+
+        failures: list[_FulltextFailure] = []
+        for attachment in candidates[:MAX_FULLTEXT_ATTEMPTS]:
+            result = _fetch_fulltext(zot, attachment)
+            if isinstance(result, str):
+                attachment_info = _format_attachment_info(attachment, failures)
+                # Calculate approximate word count
+                attachment_info += f"\n- **Word Count**: ~{len(result.split())}"
+                # Format the content with markdown for structure
+                full_text = f"\n\n## Document Content\n\n{result}"
+                break
+            failures.append(result)
+        else:
+            # Nothing usable: report the best attachment, preferring a
+            # transient error anywhere since a retry may still yield text.
+            best = failures[0]
+            reported = next((f for f in failures if f.reason == "error"), best)
+            attachment_info = _format_attachment_info(best.attachment, failures[1:])
+            full_text = f"\n\n## Document Content\n\n{_FULLTEXT_FAILURE_MESSAGES[reported.reason].format(error=reported.error)}"
 
         # Combine all sections
         return f"{header}{attachment_info}{full_text}"
