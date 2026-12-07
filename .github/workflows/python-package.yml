@@ -45,11 +45,17 @@ jobs:
       packages: write
       attestations: write
       id-token: write
+    env:
+      # Fork PRs get a read-only GITHUB_TOKEN, so GHCR rejects their pushes
+      # ("installation not allowed to Write organization package"). Still build
+      # the image for them so the check stays meaningful, but skip publishing.
+      PUSH_IMAGE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Log in to the Container registry
+        if: env.PUSH_IMAGE == 'true'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.IMAGE_REGISTRY }}
@@ -76,10 +82,11 @@ jobs:
         with:
           platforms: linux/amd64,linux/arm64
           context: .
-          push: true
+          push: ${{ env.PUSH_IMAGE == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Generate artifact attestation
+        if: env.PUSH_IMAGE == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ env.IMAGE_REGISTRY }}/${{ env.IMAGE_NAME}}
