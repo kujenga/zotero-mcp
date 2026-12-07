@@ -4,8 +4,13 @@ from typing import Annotated, Any, Literal, NamedTuple
 
 from mcp.server import MCPServer
 from pydantic import Field
+from pyzotero.errors import ResourceNotFoundError
 
-from zotero_mcp.client import get_attachment_details, get_zotero_client
+from zotero_mcp.client import (
+    AttachmentDetails,
+    get_attachment_candidates,
+    get_zotero_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -342,6 +347,20 @@ def format_item(item: dict[str, Any]) -> str:
     return "\n".join(formatted)
 
 
+# pyzotero formats HTTP errors as multi-line blocks beginning with a leading
+# newline ("\nCode: 503\nURL: ...\nMethod: GET\nResponse: <html>..."). Extract
+# only the first non-empty line so bracketed Markdown stays intact and raw HTML
+# bodies or library URLs are not dumped into tool output.
+def _summarize_error(exc: Exception, max_len: int = 200) -> str:
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    summary = " ".join(lines[0].split()).rstrip(".") if lines else ""
+    if not summary:
+        return type(exc).__name__
+    if len(summary) > max_len:
+        return f"{summary[: max_len - 3].rstrip(' .')}..."
+    return summary
+
+
 @mcp.tool(
     name="zotero_item_metadata",
     description="Get the complete metadata for a specific Zotero item, given the item key. Includes the citation key, publication details, identifiers, and timestamps.",
@@ -355,11 +374,50 @@ def get_item_metadata(item_key: str) -> str:
         if not item:
             return f"No item found with key: {item_key}"
         return format_item(item)
+    # pyzotero signals an unknown key with a 404 error rather than an empty
+    # result, so report it the same way as an empty response.
+    except ResourceNotFoundError:
+        return f"No item found with key: {item_key}"
     # Broad catch is deliberate at an MCP tool boundary: an escaping exception
     # aborts the tool call, whereas an error string lets the model see what
     # went wrong and recover.
     except Exception as e:  # noqa: BLE001
-        return f"Error retrieving item metadata: {e!s}"
+        return f"Error retrieving item metadata: {_summarize_error(e)}"
+
+
+def _retry_notice(action: str, exc: Exception, complete: str) -> str:
+    summary = _summarize_error(exc)
+    suffix = "" if summary.endswith("...") else "."
+    return f"[⚠️ Couldn't {action}: {summary}{suffix} {complete}; retry for full text.]"
+
+
+# The top-ranked attachment can have a missing or empty full-text index (e.g. a
+# scanned Connector PDF next to an OCR'd copy added later), so those fall back
+# to the next candidate. Transient errors don't: a retry may still reach the
+# better attachment. Capped to bound fulltext requests per tool call.
+MAX_FULLTEXT_ATTEMPTS = 3
+
+# Keyed by the label shown for a skipped attachment.
+_NO_TEXT_MESSAGES = {
+    "no full-text index": (
+        "[⚠️ Attachment is available, but no full-text index was found in Zotero "
+        "(the file may not be indexed or synced yet, or text extraction may not be possible).]"
+    ),
+    "no extractable text": (
+        "[⚠️ Attachment is available but text extraction is not possible. "
+        "The document may be scanned as images or have other restrictions that prevent text extraction.]"
+    ),
+}
+
+
+def _format_attachment_info(
+    attachment: AttachmentDetails, skipped: list[tuple[AttachmentDetails, str]]
+) -> str:
+    info = f"\n## Attachment Information\n- **Key**: `{attachment.key}`\n- **Type**: {attachment.content_type or 'unknown'}"
+    if skipped:
+        checked = ", ".join(f"`{a.key}` ({label})" for a, label in skipped)
+        info += f"\n- **Other attachments checked**: {checked}"
+    return info
 
 
 @mcp.tool(
@@ -375,39 +433,68 @@ def get_item_fulltext(item_key: str) -> str:
         if not item:
             return f"No item found with key: {item_key}"
 
-        # Fetch full-text content
-        attachment = get_attachment_details(zot, item)
-
-        # Prepare header with metadata
+        # Prepare header with metadata first so downstream attachment or
+        # full-text failures never discard metadata we already fetched.
         header = format_item(item)
 
-        # Add attachment information
-        if attachment is not None:
-            attachment_info = f"\n## Attachment Information\n- **Key**: `{attachment.key}`\n- **Type**: {attachment.content_type}"
+        try:
+            candidates = get_attachment_candidates(zot, item)
+        except Exception as exc:
+            logger.debug(
+                "Failed to resolve attachments for item %s",
+                item_key,
+                exc_info=True,
+            )
+            notice = _retry_notice(
+                "list attachments", exc, "Metadata above is complete"
+            )
+            return f"{header}\n\n## Attachment Information\n{notice}"
 
-            # Get the full text
-            full_text_data: Any = zot.fulltext_item(attachment.key)
-            if full_text_data and "content" in full_text_data:
-                item_text = full_text_data["content"]
-                # Calculate approximate word count
-                word_count = len(item_text.split())
-                attachment_info += f"\n- **Word Count**: ~{word_count}"
-
-                # Format the content with markdown for structure
-                full_text = f"\n\n## Document Content\n\n{item_text}"
-            else:
-                # Clear error message when text extraction isn't possible
-                full_text = "\n\n## Document Content\n\n[⚠️ Attachment is available but text extraction is not possible. The document may be scanned as images or have other restrictions that prevent text extraction.]"
-        else:
+        if not candidates:
             attachment_info = "\n\n## Attachment Information\n[❌ No suitable attachment found for full text extraction. This item may not have any attached files or they may not be in a supported format.]"
-            full_text = ""
+            return f"{header}{attachment_info}"
 
-        # Combine all sections
-        return f"{header}{attachment_info}{full_text}"
+        skipped: list[tuple[AttachmentDetails, str]] = []
+        for attachment in candidates[:MAX_FULLTEXT_ATTEMPTS]:
+            try:
+                full_text_data: Any = zot.fulltext_item(attachment.key)
+            except ResourceNotFoundError:
+                skipped.append((attachment, "no full-text index"))
+                continue
+            except Exception as exc:
+                logger.debug(
+                    "Failed to retrieve full text for attachment %s",
+                    attachment.key,
+                    exc_info=True,
+                )
+                notice = _retry_notice(
+                    "retrieve full text",
+                    exc,
+                    "Metadata and attachment details above are complete",
+                )
+                attachment_info = _format_attachment_info(attachment, skipped)
+                return f"{header}{attachment_info}\n\n## Document Content\n\n{notice}"
 
+            item_text = (full_text_data or {}).get("content") or ""
+            if item_text.strip():
+                attachment_info = _format_attachment_info(attachment, skipped)
+                attachment_info += f"\n- **Word Count**: ~{len(item_text.split())}"
+                return (
+                    f"{header}{attachment_info}\n\n## Document Content\n\n{item_text}"
+                )
+            skipped.append((attachment, "no extractable text"))
+
+        # No attempted attachment had text: report the best one.
+        best, label = skipped[0]
+        attachment_info = _format_attachment_info(best, skipped[1:])
+        return f"{header}{attachment_info}\n\n## Document Content\n\n{_NO_TEXT_MESSAGES[label]}"
+
+    # Attachment and full-text 404s are handled above, so this one is zot.item().
+    except ResourceNotFoundError:
+        return f"No item found with key: {item_key}"
     # See get_item_metadata: errors are reported to the caller, not raised.
     except Exception as e:  # noqa: BLE001
-        return f"Error retrieving item full text: {e!s}"
+        return f"Error retrieving item full text: {_summarize_error(e)}"
 
 
 # Child items are returned as search results in their own right, and under

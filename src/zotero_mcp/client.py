@@ -1,12 +1,9 @@
-import logging
 import os
 from typing import Any
 
 from dotenv import load_dotenv
 from pydantic import BaseModel
 from pyzotero import zotero
-
-logger = logging.getLogger(__name__)
 
 # Load environment variables
 load_dotenv()
@@ -41,70 +38,74 @@ class AttachmentDetails(BaseModel):
     content_type: str
 
 
-def get_attachment_details(
+def _content_type_rank(content_type: str) -> int:
+    normalized = content_type.split(";", 1)[0].strip().lower()
+    if normalized == "application/pdf":
+        return 0
+    if normalized == "text/html":
+        return 1
+    if normalized:
+        return 2
+    return 3
+
+
+# Follows Zotero desktop's Item.getBestAttachments() signals
+# (https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/item.js)
+# adapted for full-text extraction: rank by content-type tier (PDF > HTML > other
+# non-empty MIME > empty), then whether a non-empty attachment URL matches the
+# parent item's URL, then earliest UTC ISO-8601 dateAdded timestamp. The sort is
+# stable, so remaining ties keep API response order. All file-backed link modes
+# (imported_file, imported_url from Zotero Connector, linked_file) share equal
+# priority so a later manually attached supplement does not outrank a Connector PDF.
+def _attachment_sort_key(
+    data: dict[str, Any], parent_url: str
+) -> tuple[int, int, int, str]:
+    date_added = data.get("dateAdded") or ""
+    return (
+        _content_type_rank(data.get("contentType") or ""),
+        0 if parent_url and data.get("url") == parent_url else 1,
+        0 if date_added else 1,
+        date_added,
+    )
+
+
+# linked_url attachments are bare bookmarks with no stored file, so Zotero
+# never indexes them; trashed attachments are skipped like Zotero does.
+def _is_usable_attachment(data: dict[str, Any]) -> bool:
+    return (
+        data.get("itemType") == "attachment"
+        and data.get("linkMode") != "linked_url"
+        and not data.get("deleted")
+    )
+
+
+def _attachment_details(data: dict[str, Any]) -> AttachmentDetails:
+    return AttachmentDetails(
+        key=data["key"], content_type=data.get("contentType") or ""
+    )
+
+
+def get_attachment_candidates(
     zot: zotero.Zotero,
     item: dict[str, Any],
-) -> AttachmentDetails | None:
-    """Get attachment ID and content type for a Zotero item"""
-    data = item.get("data", {})
-    item_type = data.get("itemType")
+) -> list[AttachmentDetails]:
+    """Return the item's usable attachments, best first.
 
-    # Direct attachment - check if it's a PDF or other supported type
-    if item_type == "attachment":
-        content_type = data.get("contentType")
-        return AttachmentDetails(
-            key=data.get("key"),
-            content_type=content_type,
-        )
+    A direct attachment yields itself; a regular item yields its child
+    attachments. Malformed API responses raise rather than read as "no
+    attachments", so callers can report them as retryable lookup errors.
+    """
+    data = item["data"]
+    if data["itemType"] == "attachment":
+        return [_attachment_details(data)] if _is_usable_attachment(data) else []
 
-    # For regular items, look for child attachments
-    try:
-        children: Any = zot.children(data.get("key", ""))
-        # Group attachments by content type and size
-        pdfs = []
-        htmls = []
-        others = []
-
-        for child in children:
-            child_data = child.get("data", {})
-            if child_data.get("itemType") == "attachment":
-                content_type = child_data.get("contentType")
-                file_size = child_data.get("md5", "")  # Use md5 as proxy for size
-
-                if content_type == "application/pdf":
-                    pdfs.append((child_data.get("key"), content_type, file_size))
-                elif content_type == "text/html":
-                    htmls.append((child_data.get("key"), content_type, file_size))
-                else:
-                    others.append((child_data.get("key"), content_type, file_size))
-
-        # Return first match in priority order
-        if pdfs:
-            pdfs.sort(key=lambda x: x[2], reverse=True)
-            return AttachmentDetails(
-                key=pdfs[0][0],
-                content_type=pdfs[0][1],
-            )
-        if htmls:
-            htmls.sort(key=lambda x: x[2], reverse=True)
-            return AttachmentDetails(
-                key=htmls[0][0],
-                content_type=htmls[0][1],
-            )
-        if others:
-            others.sort(key=lambda x: x[2], reverse=True)
-            return AttachmentDetails(
-                key=others[0][0],
-                content_type=others[0][1],
-            )
-    except Exception:
-        # Best-effort lookup: callers treat a missing attachment as a normal
-        # outcome, so log for diagnosis rather than surfacing the failure and
-        # losing the metadata we can still return.
-        logger.debug(
-            "Failed to resolve attachments for item %s",
-            data.get("key", ""),
-            exc_info=True,
-        )
-
-    return None
+    attachments = [
+        child["data"]
+        for child in zot.children(data["key"])
+        if _is_usable_attachment(child["data"])
+    ]
+    parent_url = data.get("url") or ""
+    attachments.sort(
+        key=lambda child_data: _attachment_sort_key(child_data, parent_url)
+    )
+    return [_attachment_details(child_data) for child_data in attachments]
