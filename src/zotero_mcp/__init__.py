@@ -269,6 +269,36 @@ def format_annotation(item: dict[str, Any]) -> str:
     return "\n".join(formatted)
 
 
+def format_search_creators(data: dict[str, Any]) -> str:
+    """Keep author-only summaries compact and label other creators by role."""
+    creators = data.get("creators") or []
+    roles = {creator.get("creatorType") or "" for creator in creators}
+    # Preserve the existing Authors line when all roles are absent.
+    show_roles = bool(roles) and roles not in ({"author"}, {""})
+    if show_roles:
+        # Book editors can precede the chapter authors. Keep the authors in
+        # view before applying the three-name limit, preserving author order.
+        creators = sorted(creators, key=lambda c: c.get("creatorType") != "author")
+
+    names = []
+    for creator in creators:
+        name = creator.get("name") or ", ".join(
+            part for part in (creator.get("lastName"), creator.get("firstName")) if part
+        )
+        if not name:
+            continue
+        if len(names) == 3:
+            names.append("et al.")
+            break
+        if show_roles:
+            role = creator.get("creatorType") or "contributor"
+            name = f"{name} ({field_label(role)})"
+        names.append(name)
+
+    label = "Creators" if show_roles else "Authors"
+    return f"**{label}**: {'; '.join(names) if names else 'No authors'}"
+
+
 def format_item(item: dict[str, Any]) -> str:
     """Format a Zotero item's full metadata as a string optimized for LLM consumption"""
     data = item["data"]
@@ -861,19 +891,6 @@ def search_items(
         title = data.get("title", "Untitled")
         date = data.get("date", "")
 
-        # Format primary creators (limited to first 3)
-        creators = []
-        for creator in data.get("creators", [])[:3]:
-            if "firstName" in creator and "lastName" in creator:
-                creators.append(f"{creator['lastName']}, {creator['firstName']}")
-            elif "name" in creator:
-                creators.append(creator["name"])
-
-        if len(data.get("creators", [])) > 3:
-            creators.append("et al.")
-
-        creator_str = "; ".join(creators) if creators else "No authors"
-
         # Get a brief abstract (truncated if too long)
         abstract = data.get("abstractNote", "")
         if len(abstract) > 150:
@@ -886,7 +903,7 @@ def search_items(
         entry = [
             f"## {i + 1}. {title}",
             key_line,
-            f"**Authors**: {creator_str}",
+            format_search_creators(data),
         ]
 
         if source := get_source(data):
